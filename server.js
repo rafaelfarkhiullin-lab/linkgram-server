@@ -4,7 +4,6 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
 
-/* ===== БАЗА ===== */
 const db = new Database('linkgram.db');
 db.pragma('journal_mode = WAL');
 
@@ -39,7 +38,6 @@ function hashPass(p){ return crypto.createHash('sha256').update(p).digest('hex')
 function makeToken(){ return crypto.randomBytes(24).toString('hex'); }
 function send(ws, obj){ if(ws.readyState===1) ws.send(JSON.stringify(obj)); }
 
-/* ===== WEBSOCKET ===== */
 const wss = new WebSocket.Server({ port: PORT });
 const rooms = {};
 
@@ -51,6 +49,7 @@ wss.on('connection', ws => {
     let data;
     try { data = JSON.parse(raw); } catch { return; }
 
+    /* регистрация */
     if(data.type==='register'){
       const login = String(data.login||'').trim().toLowerCase();
       const pass = String(data.pass||'');
@@ -60,7 +59,7 @@ wss.on('connection', ws => {
 
       const profile = {
         name: login,
-        username: login,       // ← логин = юзернейм
+        username: login,
         number: '#' + Math.floor(1000 + Math.random()*9000),
         bio: 'Привет! Это мой профиль в LinkGram 🎄',
         avatar: '',
@@ -75,6 +74,7 @@ wss.on('connection', ws => {
       return;
     }
 
+    /* вход */
     if(data.type==='login'){
       const login = String(data.login||'').trim().toLowerCase();
       const pass = String(data.pass||'');
@@ -86,6 +86,7 @@ wss.on('connection', ws => {
       return;
     }
 
+    /* восстановление */
     if(data.type==='restore'){
       const s = db.prepare('SELECT login FROM sessions WHERE token=?').get(data.token);
       if(!s){ send(ws,{type:'auth_error',msg:'Сессия истекла'}); return; }
@@ -103,6 +104,31 @@ wss.on('connection', ws => {
     }
 
     if(!ws.user) return;
+
+    /* поиск пользователей по юзу */
+    if(data.type==='search_users'){
+      const q = String(data.q||'').trim().toLowerCase().replace(/^@/,'');
+      if(!q){ send(ws,{type:'search_results', users:[]}); return; }
+      const rows = db.prepare(
+        "SELECT login, profile FROM users WHERE login LIKE ? AND login != ? LIMIT 20"
+      ).all(q + '%', ws.user);
+      send(ws,{type:'search_results', users: rows.map(r=>{
+        const p = JSON.parse(r.profile);
+        return { login: r.login, name: p.name, avatar: p.avatar||'' };
+      })});
+      return;
+    }
+
+    /* найти или создать чат с пользователем */
+    if(data.type==='find_or_create_chat'){
+      const target = String(data.target||'').trim().toLowerCase();
+      if(!target || target===ws.user){ send(ws,{type:'chat_error', msg:'Неверный собеседник'}); return; }
+      const exists = db.prepare('SELECT 1 FROM users WHERE login=?').get(target);
+      if(!exists){ send(ws,{type:'chat_error', msg:'Пользователь @'+target+' не найден'}); return; }
+      const chatId = 'chat_' + [ws.user, target].sort().join('_');
+      send(ws,{type:'chat_ready', chatId, target});
+      return;
+    }
 
     if(data.type==='join'){
       ws.chatId = data.chatId;
@@ -131,7 +157,7 @@ wss.on('connection', ws => {
 
     if(data.type==='save_profile'){
       var p = data.profile || {};
-      p.username = ws.user;    // ← принудительно логин
+      p.username = ws.user;
       db.prepare('UPDATE users SET profile=?, balance=?, settings=?, nft_counters=?, gifts=? WHERE login=?')
         .run(JSON.stringify(p), data.balance, JSON.stringify(data.settings),
              JSON.stringify(data.nftCounters||{}), JSON.stringify(data.gifts||[]), ws.user);
